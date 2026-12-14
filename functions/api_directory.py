@@ -1,6 +1,16 @@
+import json
+
 import requests
 
+from functions.http_client import (
+    MAX_API_DIRECTORY_BYTES,
+    MAX_OPENAPI_SPEC_BYTES,
+    close_response,
+    read_bounded_text,
+    safe_http_get,
+)
 from functions.logger import get_logger
+from functions.validators import validate_request_url
 
 API_DIRECTORY_URL = "https://api.apis.guru/v2/list.json"
 ALLOWED_HTTP_METHODS = {"get", "post", "put", "delete", "patch"}
@@ -54,7 +64,7 @@ def _parse_directory_payload(directory):
     return apis
 
 
-def get_api_directory(force_refresh=False):
+def get_api_directory(force_refresh=False, max_bytes=MAX_API_DIRECTORY_BYTES):
     """Fetch and cache the list of public APIs from the APIs.guru directory."""
     global cached_apis
     logger = get_logger("lookupapi.directory")
@@ -63,9 +73,14 @@ def get_api_directory(force_refresh=False):
         return list(cached_apis)
 
     try:
-        response = requests.get(API_DIRECTORY_URL, timeout=20)
-        response.raise_for_status()
-        directory = response.json()
+        response = safe_http_get(API_DIRECTORY_URL, timeout=20, request_func=requests.get)
+        try:
+            response.raise_for_status()
+        except Exception:
+            close_response(response)
+            raise
+        raw_text = read_bounded_text(response, max_bytes=max_bytes)
+        directory = json.loads(raw_text)
         if not isinstance(directory, dict):
             logger.warning("Unexpected APIs.guru directory payload format.")
             return []
@@ -158,17 +173,32 @@ def get_endpoints(specification):
     return endpoints
 
 
-def get_api_details(api):
+def get_api_details(api, max_bytes=MAX_OPENAPI_SPEC_BYTES):
     """Download and parse full details and endpoints for a selected API."""
     logger = get_logger("lookupapi.directory")
     if not isinstance(api, dict) or not api.get("specification_url"):
         return None
 
     spec_url = str(api["specification_url"])
+    is_safe, validated_or_err = validate_request_url(spec_url)
+    if not is_safe:
+        logger.warning("Blocked unsafe API specification URL: %s", validated_or_err)
+        return None
+
     try:
-        response = requests.get(spec_url, timeout=20)
-        response.raise_for_status()
-        specification = response.json()
+        response = safe_http_get(
+            validated_or_err,
+            timeout=20,
+            request_func=requests.get,
+            validate_initial_url=False,
+        )
+        try:
+            response.raise_for_status()
+        except Exception:
+            close_response(response)
+            raise
+        raw_text = read_bounded_text(response, max_bytes=max_bytes)
+        specification = json.loads(raw_text)
         if not isinstance(specification, dict):
             return None
 
@@ -183,7 +213,7 @@ def get_api_details(api):
             "description": str(info.get("description") or api.get("description") or "No description available"),
             "documentation_url": get_documentation_url(specification, info, api),
             "base_url": get_base_url(specification),
-            "specification_url": spec_url,
+            "specification_url": validated_or_err,
             "endpoints": get_endpoints(specification),
         }
     except requests.exceptions.RequestException as error:

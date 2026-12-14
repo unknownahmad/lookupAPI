@@ -1,9 +1,17 @@
 import json
+import math
 import time
 
 import requests
 
 from functions.decorators import log_execution
+from functions.http_client import (
+    MAX_API_TESTER_RESPONSE_BYTES,
+    ResponseTooLargeError,
+    SafeRedirectError,
+    read_bounded_text,
+    safe_http_get,
+)
 from functions.logger import get_logger
 from functions.models import CatalogAPI
 from functions.validators import validate_request_headers, validate_request_url
@@ -42,11 +50,12 @@ def build_default_request(api):
     return {"method": "GET", "url": full_url, "params": params, "headers": headers}
 
 
-def format_response_body(response, max_chars=MAX_RESPONSE_DISPLAY_CHARS):
+def format_response_body(response, max_chars=MAX_RESPONSE_DISPLAY_CHARS, raw_text=None):
     """Format a requests.Response body as pretty JSON when valid, otherwise raw text."""
     headers = getattr(response, "headers", None) or {}
     content_type = str(headers.get("Content-Type") or "").lower()
-    raw_text = getattr(response, "text", None) or ""
+    if raw_text is None:
+        raw_text = getattr(response, "text", None) or ""
     stripped = raw_text.lstrip()
 
     formatted_text = raw_text
@@ -98,8 +107,15 @@ def _build_result(
     }
 
 
-def _prepare_request_inputs(method, url, params, headers, timeout):
-    """Validate GET method, URL, timeout, query parameters, and headers before sending."""
+def _prepare_request_inputs(
+    method,
+    url,
+    params,
+    headers,
+    timeout,
+    max_response_bytes=MAX_API_TESTER_RESPONSE_BYTES,
+):
+    """Validate GET method, URL, timeout, response size cap, query parameters, and headers."""
     clean_method = str(method or "GET").strip().upper()
     if clean_method not in SUPPORTED_METHODS:
         msg = f"Unsupported HTTP method '{clean_method}'. Only GET requests are supported."
@@ -109,7 +125,12 @@ def _prepare_request_inputs(method, url, params, headers, timeout):
     if not is_valid_url:
         return None, _build_result(False, clean_method, error=validated_or_err)
 
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
         return None, _build_result(
             False,
             clean_method,
@@ -131,12 +152,26 @@ def _prepare_request_inputs(method, url, params, headers, timeout):
             False, clean_method, reason="Invalid Header", error=header_err, final_url=validated_or_err
         )
 
+    if (
+        isinstance(max_response_bytes, bool)
+        or not isinstance(max_response_bytes, int)
+        or max_response_bytes <= 0
+    ):
+        return None, _build_result(
+            False,
+            clean_method,
+            reason="Invalid Limit",
+            error="Maximum response size must be a positive integer number of bytes.",
+            final_url=validated_or_err,
+        )
+
     return {
         "method": "GET",
         "url": validated_or_err,
         "params": clean_params or None,
         "headers": clean_headers or None,
         "timeout": timeout,
+        "max_response_bytes": max_response_bytes,
     }, None
 
 
@@ -147,13 +182,22 @@ def _execute_http_request(prepared):
     start = time.perf_counter()
 
     try:
-        response = requests.get(
+        response = safe_http_get(
             target_url,
             params=prepared["params"],
             headers=prepared["headers"],
             timeout=timeout,
+            request_func=requests.get,
+            validate_initial_url=False,
         )
-        return response, round((time.perf_counter() - start) * 1000, 1), None
+        body_text = read_bounded_text(response, max_bytes=prepared["max_response_bytes"])
+        return response, body_text, round((time.perf_counter() - start) * 1000, 1), None
+    except ResponseTooLargeError as err:
+        reason, msg = err.reason, str(err)
+    except SafeRedirectError as err:
+        reason, msg = err.reason, str(err)
+    except requests.exceptions.TooManyRedirects as err:
+        reason, msg = "Too Many Redirects", f"Too many redirects: {err}"
     except requests.exceptions.InvalidHeader as err:
         reason, msg = "Invalid Header", f"Invalid request header: {err}"
     except requests.exceptions.InvalidURL as err:
@@ -167,23 +211,34 @@ def _execute_http_request(prepared):
 
     elapsed_ms = round((time.perf_counter() - start) * 1000, 1)
     logger.warning("%s request failed (%s) after %.1f ms.", method, reason, elapsed_ms)
-    return None, elapsed_ms, _build_result(
+    return None, "", elapsed_ms, _build_result(
         False, method, reason=reason, response_time_ms=elapsed_ms, error=msg, final_url=target_url
     )
 
 
-def _handle_http_response(method, response, elapsed_ms):
+def _handle_http_response(method, response, elapsed_ms, body_text=None):
     """Format an HTTP response into a structured success, rate-limited, or error result."""
     logger = get_logger("lookupapi.api_tester")
-    formatted_body, is_json, parse_warning = format_response_body(response)
-    status_code = response.status_code
-    reason = str(response.reason or "")
-    final_url = str(response.url)
+    status_code = getattr(response, "status_code", None)
+    if response is None or isinstance(status_code, bool) or not isinstance(status_code, int):
+        logger.warning("%s request returned an unexpected or malformed response.", method)
+        return _build_result(
+            False,
+            method,
+            reason="Unexpected Response",
+            response_time_ms=elapsed_ms,
+            error="Received an unexpected or malformed HTTP response.",
+        )
+
+    formatted_body, is_json, parse_warning = format_response_body(response, raw_text=body_text)
+    reason = str(getattr(response, "reason", None) or "")
+    final_url = str(getattr(response, "url", None) or "")
+    resp_headers = getattr(response, "headers", None) or {}
 
     logger.info("%s request completed with HTTP %s in %.1f ms.", method, status_code, elapsed_ms)
 
     if status_code == 429:
-        retry_after = response.headers.get("Retry-After")
+        retry_after = resp_headers.get("Retry-After")
         retry_note = f" Retry after {retry_after}s." if retry_after else " Please wait before trying again."
         return _build_result(
             False,
@@ -225,9 +280,23 @@ def _handle_http_response(method, response, elapsed_ms):
 
 
 @log_execution
-def send_api_request(method, url, params=None, headers=None, timeout=DEFAULT_TIMEOUT):
+def send_api_request(
+    method,
+    url,
+    params=None,
+    headers=None,
+    timeout=DEFAULT_TIMEOUT,
+    max_response_bytes=MAX_API_TESTER_RESPONSE_BYTES,
+):
     """Send a single GET request and return a structured result dictionary."""
-    prepared, validation_error = _prepare_request_inputs(method, url, params, headers, timeout)
+    prepared, validation_error = _prepare_request_inputs(
+        method,
+        url,
+        params,
+        headers,
+        timeout,
+        max_response_bytes=max_response_bytes,
+    )
     if validation_error is not None:
         get_logger("lookupapi.api_tester").warning(
             "Rejected %s request before sending (%s).",
@@ -236,13 +305,26 @@ def send_api_request(method, url, params=None, headers=None, timeout=DEFAULT_TIM
         )
         return validation_error
 
-    response, elapsed_ms, request_error = _execute_http_request(prepared)
+    response, body_text, elapsed_ms, request_error = _execute_http_request(prepared)
     if request_error is not None:
         return request_error
 
-    return _handle_http_response(prepared["method"], response, elapsed_ms)
+    return _handle_http_response(prepared["method"], response, elapsed_ms, body_text=body_text)
 
 
-def send_get_request(url, params=None, headers=None, timeout=DEFAULT_TIMEOUT):
+def send_get_request(
+    url,
+    params=None,
+    headers=None,
+    timeout=DEFAULT_TIMEOUT,
+    max_response_bytes=MAX_API_TESTER_RESPONSE_BYTES,
+):
     """Send a single GET request and return a structured result dictionary."""
-    return send_api_request("GET", url, params=params, headers=headers, timeout=timeout)
+    return send_api_request(
+        "GET",
+        url,
+        params=params,
+        headers=headers,
+        timeout=timeout,
+        max_response_bytes=max_response_bytes,
+    )

@@ -1,3 +1,5 @@
+import json
+import socket
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -5,10 +7,26 @@ import requests
 
 from functions import api_directory
 
+PUBLIC_ADDRINFO = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+
+def _make_json_stream_response(payload_obj, status_code=200, headers=None):
+    raw_bytes = json.dumps(payload_obj).encode("utf-8")
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.headers = headers if headers is not None else {}
+    resp.encoding = "utf-8"
+    resp.raise_for_status.return_value = None
+    resp.iter_content.return_value = [raw_bytes]
+    return resp
+
 
 class TestAPIDirectory(unittest.TestCase):
     def setUp(self):
         api_directory.cached_apis = None
+        dns_patcher = patch("functions.validators.socket.getaddrinfo", return_value=PUBLIC_ADDRINFO)
+        self.mock_getaddrinfo = dns_patcher.start()
+        self.addCleanup(dns_patcher.stop)
 
     def tearDown(self):
         api_directory.cached_apis = None
@@ -75,9 +93,7 @@ class TestAPIDirectory(unittest.TestCase):
                 }
             },
         }
-        mock_response = MagicMock()
-        mock_response.json.return_value = payload
-        mock_response.raise_for_status.return_value = None
+        mock_response = _make_json_stream_response(payload)
         mock_get.return_value = mock_response
 
         results = api_directory.get_api_directory(force_refresh=True)
@@ -101,27 +117,48 @@ class TestAPIDirectory(unittest.TestCase):
         cached_results = api_directory.get_api_directory()
         self.assertEqual(cached_results, results)
         mock_get.assert_called_once()
+        mock_response.close.assert_called_once()
 
     @patch("functions.api_directory.requests.get")
     def test_get_api_directory_handles_non_dict_payload(self, mock_get):
-        mock_response = MagicMock()
-        mock_response.json.return_value = ["unexpected", "list"]
-        mock_response.raise_for_status.return_value = None
+        mock_response = _make_json_stream_response(["unexpected", "list"])
         mock_get.return_value = mock_response
 
         self.assertEqual(api_directory.get_api_directory(force_refresh=True), [])
 
     @patch("functions.api_directory.requests.get")
     def test_get_api_directory_handles_invalid_json_and_request_error(self, mock_get):
-        bad_json_response = MagicMock()
+        bad_json_response = MagicMock(status_code=200, headers={}, encoding="utf-8")
         bad_json_response.raise_for_status.return_value = None
-        bad_json_response.json.side_effect = ValueError("Invalid JSON")
+        bad_json_response.iter_content.return_value = [b"{invalid json"]
         mock_get.return_value = bad_json_response
 
         self.assertEqual(api_directory.get_api_directory(force_refresh=True), [])
+        bad_json_response.close.assert_called_once()
 
         mock_get.side_effect = requests.exceptions.RequestException("Network failure")
         self.assertEqual(api_directory.get_api_directory(force_refresh=True), [])
+
+    @patch("functions.api_directory.requests.get")
+    def test_get_api_directory_blocks_unsafe_redirect_and_oversized_payload(self, mock_get):
+        redirect_resp = MagicMock(
+            status_code=302,
+            headers={"Location": "http://127.0.0.1/private.json"},
+        )
+        mock_get.return_value = redirect_resp
+
+        self.assertEqual(api_directory.get_api_directory(force_refresh=True), [])
+        mock_get.assert_called_once()
+        redirect_resp.close.assert_called_once()
+
+        oversized_resp = _make_json_stream_response(
+            {"big.example": {"versions": {"1.0": {"info": {"title": "X" * 200}}}}},
+            headers={"Content-Length": "10"},
+        )
+        mock_get.return_value = oversized_resp
+
+        self.assertEqual(api_directory.get_api_directory(force_refresh=True, max_bytes=50), [])
+        oversized_resp.close.assert_called_once()
 
     def test_parse_directory_payload_handles_malformed_entries(self):
         malformed_payload = {
@@ -179,14 +216,14 @@ class TestAPIDirectory(unittest.TestCase):
 
     @patch("functions.api_directory.requests.get")
     def test_get_api_details_parses_openapi_and_handles_failures(self, mock_get):
-        spec_response = MagicMock()
-        spec_response.raise_for_status.return_value = None
-        spec_response.json.return_value = {
-            "servers": [{"url": "https://api.example.com/v1"}],
-            "externalDocs": {"url": "https://docs.example.com"},
-            "info": {"title": "Example API", "version": "1.2", "description": "Test spec"},
-            "paths": {"/health": {"get": {"summary": "Health check"}}},
-        }
+        spec_response = _make_json_stream_response(
+            {
+                "servers": [{"url": "https://api.example.com/v1"}],
+                "externalDocs": {"url": "https://docs.example.com"},
+                "info": {"title": "Example API", "version": "1.2", "description": "Test spec"},
+                "paths": {"/health": {"get": {"summary": "Health check"}}},
+            }
+        )
         mock_get.return_value = spec_response
 
         api_entry = {
@@ -211,11 +248,73 @@ class TestAPIDirectory(unittest.TestCase):
         self.assertIsNone(api_directory.get_api_details(api_entry))
 
         mock_get.side_effect = None
-        bad_spec_response = MagicMock()
-        bad_spec_response.raise_for_status.return_value = None
-        bad_spec_response.json.return_value = ["invalid"]
+        bad_spec_response = _make_json_stream_response(["invalid"])
         mock_get.return_value = bad_spec_response
         self.assertIsNone(api_directory.get_api_details(api_entry))
+
+    @patch("functions.api_directory.requests.get")
+    def test_get_api_details_rejects_unsafe_spec_urls_without_fetching(self, mock_get):
+        unsafe_urls = [
+            "http://localhost:8000/openapi.json",
+            "http://127.0.0.1/openapi.json",
+            "http://10.0.0.5/openapi.json",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://user:pass@example.com/openapi.json",
+        ]
+        for url in unsafe_urls:
+            with self.subTest(url=url):
+                result = api_directory.get_api_details({"name": "Bad", "specification_url": url})
+                self.assertIsNone(result)
+
+        mock_get.assert_not_called()
+
+    @patch("functions.api_directory.requests.get")
+    def test_get_api_details_blocks_unsafe_redirect_and_oversized_spec(self, mock_get):
+        api_entry = {
+            "name": "Example",
+            "provider": "example.com",
+            "version": "1.0",
+            "specification_url": "https://example.com/openapi.json",
+        }
+
+        unsafe_redirect = MagicMock(
+            status_code=302,
+            headers={"Location": "http://127.0.0.1/secret.json"},
+        )
+        mock_get.return_value = unsafe_redirect
+        self.assertIsNone(api_directory.get_api_details(api_entry))
+        mock_get.assert_called_once()
+        unsafe_redirect.close.assert_called_once()
+
+        mock_get.reset_mock()
+        safe_redirect = MagicMock(
+            status_code=302,
+            headers={"Location": "https://cdn.example.com/v2/openapi.json"},
+        )
+        spec_response = _make_json_stream_response(
+            {
+                "servers": [{"url": "https://cdn.example.com/v2"}],
+                "info": {"title": "Redirected API", "version": "2.0"},
+                "paths": {"/ping": {"get": {"summary": "Ping"}}},
+            }
+        )
+        mock_get.side_effect = [safe_redirect, spec_response]
+
+        details = api_directory.get_api_details(api_entry)
+        self.assertIsNotNone(details)
+        self.assertEqual(details["name"], "Redirected API")
+        self.assertEqual(details["endpoints"], [{"method": "GET", "path": "/ping", "summary": "Ping"}])
+        self.assertEqual(mock_get.call_count, 2)
+
+        mock_get.reset_mock()
+        mock_get.side_effect = None
+        oversized_spec = _make_json_stream_response(
+            {"info": {"title": "Large Spec"}, "paths": {"/" + "a" * 200: {}}},
+            headers={"Content-Length": "15"},
+        )
+        mock_get.return_value = oversized_spec
+        self.assertIsNone(api_directory.get_api_details(api_entry, max_bytes=50))
+        oversized_spec.close.assert_called_once()
 
 
 if __name__ == "__main__":
