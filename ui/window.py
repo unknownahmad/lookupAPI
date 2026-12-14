@@ -3,10 +3,13 @@
 # ==========================================
 
 from functools import partial
+import queue
+import threading
 import customtkinter as ctk
 
 from functions.api_directory import get_api_details, get_api_directory, search_apis
 from functions.database import get_saved_APIs, save_API
+from functions.logger import get_logger
 from ui.menu import (
     ACCENT_HOVER, ACCENT_PRIMARY, ACCENT_SECONDARY, BG_CARD, BG_MAIN,
     BG_SURFACE, BORDER_COLOR, COLOR_ERROR, COLOR_SUCCESS, COLOR_WARNING,
@@ -30,6 +33,7 @@ from ui.theme import (
 # ==========================================
 MAX_VISIBLE_RESULTS = 75
 MAX_VISIBLE_ENDPOINTS = 50
+DISCOVER_POLL_INTERVAL_MS = 40
 
 
 def clear_frame(frame):
@@ -107,27 +111,193 @@ def render_discover_details(details_frame, api, details):
         ctk.CTkLabel(ep_card, text=note, text_color=TEXT_MUTED, font=font_ui(11)).pack(padx=14, pady=(4, 10), anchor="w")
 
 
-def select_discover_api(api, state, widgets):
-    """Fetch full specification details for the chosen API and update the panel."""
+def _is_discover_view_active(state, widgets, session_id):
+    """Return True only while the Discover screen for session_id is still mounted and active."""
+    if state.get("discover_session_id") != session_id:
+        return False
+    if "active_section" in state and state["active_section"] != "discover":
+        return False
+
+    for key in ("status_label", "list_frame", "details_frame"):
+        widget = widgets.get(key)
+        if widget is None or not widget.winfo_exists():
+            return False
+    return True
+
+
+def discover_directory_worker(result_queue):
+    """Fetch the APIs.guru directory off the main thread and push the outcome to result_queue."""
+    try:
+        apis = get_api_directory()
+        if not isinstance(apis, list):
+            result_queue.put(
+                {
+                    "ok": False,
+                    "apis": [],
+                    "error": "Unexpected APIs.guru directory response format.",
+                }
+            )
+            return
+        result_queue.put({"ok": True, "apis": apis, "error": ""})
+    except Exception as error:
+        get_logger("lookupapi.ui.discover").error(
+            "Directory worker failed (%s).", type(error).__name__
+        )
+        result_queue.put(
+            {
+                "ok": False,
+                "apis": [],
+                "error": "Could not load APIs.guru directory. Please try again.",
+            }
+        )
+
+
+def apply_discover_directory_result(result, state, widgets):
+    """Update Discover catalog state and widgets on the Tkinter main thread."""
+    status_label = widgets["status_label"]
+    count_label = widgets["count_label"]
+    apis = result.get("apis") or []
+    ok = bool(result.get("ok"))
+
+    if not ok or len(apis) == 0:
+        state["directory"] = []
+        error_msg = (
+            result.get("error")
+            or "Could not load APIs.guru directory. Check your connection."
+        )
+        status_label.configure(text=error_msg, text_color=COLOR_ERROR)
+        render_discover_list([], state, widgets)
+        count_label.configure(text="Could not load directory")
+        return
+
+    state["directory"] = list(apis)
+    status_label.configure(
+        text="Catalog ready. Select an API to view specification details.",
+        text_color=TEXT_MUTED,
+    )
+    query = widgets["search_entry"].get() if widgets.get("search_entry") else ""
+    visible = (
+        search_apis(query, state["directory"])
+        if str(query or "").strip()
+        else state["directory"]
+    )
+    render_discover_list(visible, state, widgets)
+
+
+def poll_discover_directory(result_queue, req_id, session_id, state, widgets):
+    """Poll the directory worker queue on the main Tkinter thread."""
+    if not _is_discover_view_active(state, widgets, session_id):
+        return
+    if req_id != state.get("directory_request_id"):
+        return
+
+    try:
+        result = result_queue.get_nowait()
+    except queue.Empty:
+        widgets["list_frame"].after(
+            DISCOVER_POLL_INTERVAL_MS,
+            partial(poll_discover_directory, result_queue, req_id, session_id, state, widgets),
+        )
+        return
+
+    apply_discover_directory_result(result, state, widgets)
+
+
+def discover_details_worker(api, result_queue):
+    """Fetch and parse OpenAPI specification details off the main thread."""
+    try:
+        details = get_api_details(dict(api))
+        result_queue.put({"ok": True, "details": details, "error": ""})
+    except Exception as error:
+        get_logger("lookupapi.ui.discover").error(
+            "Specification worker failed (%s).", type(error).__name__
+        )
+        result_queue.put(
+            {
+                "ok": False,
+                "details": None,
+                "error": "Failed to load specification details",
+            }
+        )
+
+
+def apply_discover_details_result(api, result, state, widgets):
+    """Update selected API state and details panel on the Tkinter main thread."""
     details_frame = widgets["details_frame"]
     status_label = widgets["status_label"]
+    details = result.get("details") if result.get("ok") else None
 
-    status_label.configure(text=f"Loading specification for '{str(api.get('name') or '')[:45]}'...", text_color=ACCENT_SECONDARY)
-    clear_frame(details_frame)
-    ctk.CTkLabel(details_frame, text="Loading OpenAPI specification and endpoints, please wait...", text_color=TEXT_MUTED, font=font_ui(12)).pack(padx=14, pady=18, anchor="w")
-    status_label.update_idletasks()
-
-    details = get_api_details(api)
     if details is not None:
         selected = dict(api)
         selected.update(details)
         state["selected_api"] = selected
-        status_label.configure(text=f"Loaded '{str(selected.get('name') or '')[:45]}' ({len(details.get('endpoints', []))} endpoints).", text_color=COLOR_SUCCESS)
+        status_label.configure(
+            text=f"Loaded '{str(selected.get('name') or '')[:45]}' ({len(details.get('endpoints', []))} endpoints).",
+            text_color=COLOR_SUCCESS,
+        )
     else:
         state["selected_api"] = dict(api)
-        status_label.configure(text="Loaded basic info (full specification unavailable).", text_color=COLOR_WARNING)
+        if not result.get("ok") and result.get("error"):
+            warn_msg = f"Loaded basic info ({result['error']})."
+        else:
+            warn_msg = "Loaded basic info (full specification unavailable)."
+        status_label.configure(text=warn_msg, text_color=COLOR_WARNING)
 
     render_discover_details(details_frame, api, details)
+
+
+def poll_discover_details(result_queue, req_id, session_id, api, state, widgets):
+    """Poll the specification worker queue on the main Tkinter thread."""
+    if not _is_discover_view_active(state, widgets, session_id):
+        return
+    if req_id != state.get("details_request_id"):
+        return
+
+    try:
+        result = result_queue.get_nowait()
+    except queue.Empty:
+        widgets["details_frame"].after(
+            DISCOVER_POLL_INTERVAL_MS,
+            partial(poll_discover_details, result_queue, req_id, session_id, api, state, widgets),
+        )
+        return
+
+    apply_discover_details_result(api, result, state, widgets)
+
+
+def select_discover_api(api, state, widgets):
+    """Start background specification loading for the chosen API and show a loading state."""
+    details_frame = widgets["details_frame"]
+    status_label = widgets["status_label"]
+
+    req_id = state.get("details_request_id", 0) + 1
+    state["details_request_id"] = req_id
+    session_id = state.get("discover_session_id", 0)
+    state["selected_api"] = None
+
+    status_label.configure(
+        text=f"Loading specification for '{str(api.get('name') or '')[:45]}'...",
+        text_color=ACCENT_SECONDARY,
+    )
+    clear_frame(details_frame)
+    ctk.CTkLabel(
+        details_frame,
+        text="Loading OpenAPI specification and endpoints, please wait...",
+        text_color=TEXT_MUTED,
+        font=font_ui(12),
+    ).pack(padx=14, pady=18, anchor="w")
+
+    result_queue = queue.Queue()
+    worker = threading.Thread(
+        target=discover_details_worker,
+        args=(dict(api), result_queue),
+        daemon=True,
+    )
+    worker.start()
+    details_frame.after(
+        DISCOVER_POLL_INTERVAL_MS,
+        partial(poll_discover_details, result_queue, req_id, session_id, dict(api), state, widgets),
+    )
 
 
 def render_discover_list(apis, state, widgets):
@@ -192,6 +362,9 @@ def handle_save_api(state, widgets):
 def show_discover_screen(content_frame, state, on_back):
     """Build and display the Discover APIs catalog and details screen."""
     state["selected_api"] = None
+    state["active_section"] = "discover"
+    session_id = state.get("discover_session_id", 0) + 1
+    state["discover_session_id"] = session_id
 
     header = ctk.CTkFrame(content_frame, fg_color="transparent")
     header.pack(padx=PAD_PAGE_X, pady=(18, 8), fill="x")
@@ -236,20 +409,45 @@ def show_discover_screen(content_frame, state, on_back):
     ctk.CTkButton(footer, text="Save API", command=partial(handle_save_api, state, widgets), width=106, height=BTN_HEIGHT, corner_radius=RADIUS_CONTROL, fg_color=ACCENT_PRIMARY, hover_color=ACCENT_HOVER, font=font_ui(12, "bold")).pack(side="left", padx=(0, 12))
     status_label.pack(side="left", fill="x", expand=True)
 
-    if len(state["directory"]) == 0:
-        status_label.configure(text="Loading API directory from APIs.guru...", text_color=ACCENT_SECONDARY)
-        content_frame.update_idletasks()
-        state["directory"] = get_api_directory()
+    if len(state["directory"]) > 0:
+        status_label.configure(
+            text="Catalog ready. Select an API to view specification details.",
+            text_color=TEXT_MUTED,
+        )
+        render_discover_list(state["directory"], state, widgets)
+        return
 
-    if len(state["directory"]) == 0:
-        status_label.configure(text="Could not load APIs.guru directory. Check your connection.", text_color=COLOR_ERROR)
-    else:
-        status_label.configure(text="Catalog ready. Select an API to view specification details.", text_color=TEXT_MUTED)
-    render_discover_list(state["directory"], state, widgets)
+    count_label.configure(text="Loading API directory...")
+    ctk.CTkLabel(
+        list_frame,
+        text="Loading API catalog from APIs.guru, please wait...",
+        text_color=TEXT_MUTED,
+        font=font_ui(12),
+    ).pack(padx=10, pady=14, anchor="w")
+    status_label.configure(
+        text="Loading API directory from APIs.guru...",
+        text_color=ACCENT_SECONDARY,
+    )
+
+    req_id = state.get("directory_request_id", 0) + 1
+    state["directory_request_id"] = req_id
+    result_queue = queue.Queue()
+    worker = threading.Thread(
+        target=discover_directory_worker,
+        args=(result_queue,),
+        daemon=True,
+    )
+    worker.start()
+    list_frame.after(
+        DISCOVER_POLL_INTERVAL_MS,
+        partial(poll_discover_directory, result_queue, req_id, session_id, state, widgets),
+    )
 
 
 def navigate_to(section, content_frame, state, callbacks):
     """Switch the main content area to the selected section and update sidebar state."""
+    state["active_section"] = section
+    state["discover_session_id"] = state.get("discover_session_id", 0) + 1
     clear_frame(content_frame)
     for nav_key, btn in state.get("nav_buttons", {}).items():
         if nav_key == section:
@@ -285,7 +483,15 @@ def start_application(auto_mainloop=True):
     window.minsize(980, 620)
     window.configure(fg_color=BG_MAIN)
 
-    state = {"directory": [], "selected_api": None, "nav_buttons": {}}
+    state = {
+        "directory": [],
+        "selected_api": None,
+        "nav_buttons": {},
+        "active_section": "home",
+        "discover_session_id": 0,
+        "directory_request_id": 0,
+        "details_request_id": 0,
+    }
     content_frame = ctk.CTkFrame(window, corner_radius=0, fg_color=BG_MAIN)
 
     callbacks = {}
