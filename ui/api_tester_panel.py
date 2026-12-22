@@ -8,6 +8,7 @@ import threading
 import customtkinter as ctk
 
 from functions.api_tester import build_default_request, send_api_request
+from functions.logger import get_logger
 from ui.response_panel import build_response_card, update_response_card
 from ui.theme import (
     ACCENT_HOVER, ACCENT_PRIMARY, ACCENT_SECONDARY, BG_CARD,
@@ -75,7 +76,24 @@ def collect_key_value_pairs(rows_list):
 
 def request_worker(url, params, headers, result_queue):
     """Run a GET send_api_request call in a background thread and push its result to a queue."""
-    outcome = send_api_request("GET", url, params=params, headers=headers)
+    try:
+        outcome = send_api_request("GET", url, params=params, headers=headers)
+    except Exception as error:
+        get_logger("lookupapi.ui.api_tester").error(
+            "API tester worker failed (%s).", type(error).__name__
+        )
+        outcome = {
+            "ok": False,
+            "method": "GET",
+            "status_code": None,
+            "reason": "Request Error",
+            "response_time_ms": 0.0,
+            "is_json": False,
+            "body": "",
+            "error": "Unexpected error while sending request. Please try again.",
+            "rate_limited": False,
+            "final_url": str(url or ""),
+        }
     result_queue.put(outcome)
 
 

@@ -21,6 +21,12 @@ SPECIFIC_FAILURE_REASONS = {
     "Unsupported Method",
     "Timeout",
     "Connection Error",
+    "Unsafe Redirect",
+    "Redirect Loop",
+    "Too Many Redirects",
+    "Redirect Error",
+    "Response Too Large",
+    "Unexpected Response",
 }
 
 
