@@ -8,7 +8,7 @@ import threading
 import customtkinter as ctk
 
 from functions.api_directory import get_api_details, get_api_directory, search_apis
-from functions.database import get_saved_APIs, save_API
+from functions.database import save_API_result
 from functions.logger import get_logger
 from ui.menu import (
     ACCENT_HOVER, ACCENT_PRIMARY, ACCENT_SECONDARY, BG_CARD, BG_MAIN,
@@ -340,7 +340,7 @@ def handle_discover_search(state, widgets, _event=None):
 
 
 def handle_save_api(state, widgets):
-    """Save the selected API and display success, duplicate, or error feedback."""
+    """Save the selected API and display success, duplicate, config, or DB error feedback."""
     selected = state.get("selected_api")
     status_label = widgets["status_label"]
 
@@ -348,15 +348,27 @@ def handle_save_api(state, widgets):
         status_label.configure(text="Please select an API from the list before saving.", text_color=COLOR_WARNING)
         return
 
-    api_name = str(selected.get("name") or "").strip()[:100]
-    existing_names = {str(item.get("name") or "").strip().lower() for item in get_saved_APIs()}
-
-    if save_API(selected):
+    result = save_API_result(selected)
+    status = result.get("status")
+    if status == "success":
         status_label.configure(text="API saved successfully", text_color=COLOR_SUCCESS)
-    elif api_name.lower() in existing_names:
+    elif status == "duplicate":
         status_label.configure(text="This API is already saved", text_color=COLOR_WARNING)
+    elif status == "invalid":
+        status_label.configure(
+            text=result.get("error") or "Invalid API data. Cannot save.",
+            text_color=COLOR_WARNING,
+        )
+    elif status == "config_error":
+        status_label.configure(
+            text=result.get("error") or "Database configuration is missing or invalid.",
+            text_color=COLOR_ERROR,
+        )
     else:
-        status_label.configure(text="Could not save API. Please try again.", text_color=COLOR_ERROR)
+        status_label.configure(
+            text=result.get("error") or "Database unavailable. Could not save API.",
+            text_color=COLOR_ERROR,
+        )
 
 
 def show_discover_screen(content_frame, state, on_back):

@@ -7,7 +7,11 @@ from tkinter import messagebox
 import customtkinter as ctk
 
 from functions.catalogue import load_verified_free_apis
-from functions.database import get_saved_APIs, remove_saved_API
+from functions.database import (
+    fetch_saved_APIs_result,
+    get_saved_APIs,
+    remove_saved_API_result,
+)
 from functions.utils import get_activity
 from ui.theme import (
     ACCENT_HOVER, ACCENT_PRIMARY, ACCENT_SECONDARY, BG_CARD, BG_CODE,
@@ -241,7 +245,18 @@ def populate_saved_apis_list(list_frame, details_frame, state, status_label):
     for child in list_frame.winfo_children():
         child.destroy()
 
-    saved_apis = get_saved_APIs()
+    result = fetch_saved_APIs_result()
+    status = result.get("status")
+    if not result.get("ok"):
+        if status == "config_error":
+            err_msg = result.get("error") or "Database configuration is missing or invalid."
+        else:
+            err_msg = result.get("error") or "Could not connect to the database."
+        ctk.CTkLabel(list_frame, text=err_msg, text_color=COLOR_ERROR, wraplength=260, justify="left", font=font_ui(12)).pack(padx=10, pady=14, anchor="w")
+        status_label.configure(text=err_msg, text_color=COLOR_ERROR)
+        return
+
+    saved_apis = result.get("data") or []
     if len(saved_apis) == 0:
         ctk.CTkLabel(list_frame, text="No saved APIs found.", text_color=TEXT_MUTED, font=font_ui(12)).pack(padx=10, pady=14, anchor="w")
         return
@@ -272,15 +287,29 @@ def delete_selected_saved_api(list_frame, details_frame, state, status_label):
         status_label.configure(text="Removal cancelled.", text_color=TEXT_MUTED)
         return
 
-    if remove_saved_API(api_id):
+    result = remove_saved_API_result(api_id, api_name=api_name)
+    status = result.get("status")
+    if status == "success":
         state["selected_api"] = None
         for child in details_frame.winfo_children():
             child.destroy()
         ctk.CTkLabel(details_frame, text="Select a saved API on the left to inspect its details.", text_color=TEXT_MUTED, font=font_ui(12)).pack(padx=14, pady=18, anchor="w")
         status_label.configure(text=f"Removed '{api_name}' successfully.", text_color=COLOR_SUCCESS)
         populate_saved_apis_list(list_frame, details_frame, state, status_label)
+    elif status == "not_found":
+        status_label.configure(text="This saved API was not found in the database.", text_color=COLOR_WARNING)
+    elif status == "invalid":
+        status_label.configure(text=result.get("error") or "Invalid API ID.", text_color=COLOR_WARNING)
+    elif status == "config_error":
+        status_label.configure(
+            text=result.get("error") or "Database configuration is missing or invalid.",
+            text_color=COLOR_ERROR,
+        )
     else:
-        status_label.configure(text="Could not remove the selected API.", text_color=COLOR_ERROR)
+        status_label.configure(
+            text=result.get("error") or "Database unavailable. Could not remove the selected API.",
+            text_color=COLOR_ERROR,
+        )
 
 
 def show_saved_apis_screen(content_frame, on_back):
