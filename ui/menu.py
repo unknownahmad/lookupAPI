@@ -1,7 +1,3 @@
-# ==========================================
-# MIDTERM CODE
-# ==========================================
-
 from functools import partial
 from tkinter import messagebox
 import customtkinter as ctk
@@ -21,10 +17,6 @@ from ui.theme import (
     METHOD_COLORS, PAD_PAGE_X, RADIUS_BADGE, RADIUS_CONTROL,
     RADIUS_PANEL, TEXT_MAIN, TEXT_MUTED, TEXT_SECONDARY, font_mono, font_ui,
 )
-
-# ==========================================
-# MIDTERM CODE
-# ==========================================
 
 
 def wrap_long_text(text, max_chars):
@@ -88,14 +80,8 @@ def create_sidebar(window, callbacks):
     sidebar.pack(side="left", fill="y")
     sidebar.pack_propagate(False)
 
-    # ==========================================
-    # FINAL CODE
-    # ==========================================
     ctk.CTkFrame(window, width=1, corner_radius=0, fg_color=BORDER_COLOR).pack(side="left", fill="y")
 
-    # ==========================================
-    # MIDTERM CODE
-    # ==========================================
     brand = ctk.CTkFrame(sidebar, fg_color="transparent")
     brand.pack(padx=18, pady=(22, 2), fill="x")
     ctk.CTkLabel(brand, text="LOOKUPAPI", text_color=TEXT_MAIN, font=font_ui(17, "bold")).pack(side="left")
@@ -118,16 +104,10 @@ def create_sidebar(window, callbacks):
         btn.pack(padx=12, pady=2, fill="x")
         nav_buttons[key] = btn
 
-    # ==========================================
-    # FINAL CODE
-    # ==========================================
     if "test_apis" in callbacks:
         from ui.test_apis_screen import add_test_apis_nav_button
         add_test_apis_nav_button(sidebar, nav_buttons, callbacks["test_apis"])
 
-    # ==========================================
-    # MIDTERM CODE
-    # ==========================================
     ctk.CTkButton(
         sidebar, text="Exit", command=callbacks["exit"], height=BTN_HEIGHT,
         corner_radius=RADIUS_CONTROL, fg_color=BG_CARD, hover_color=COLOR_ERROR_HOVER,
@@ -152,14 +132,8 @@ def show_home_screen(content_frame, callbacks):
     cta_row = ctk.CTkFrame(hero, fg_color="transparent")
     cta_row.pack(padx=24, pady=(0, 20), fill="x")
     ctk.CTkButton(cta_row, text="Discover APIs", command=callbacks["discover"], height=34, width=148, corner_radius=RADIUS_CONTROL, fg_color=ACCENT_PRIMARY, hover_color=ACCENT_HOVER, text_color=TEXT_MAIN, font=font_ui(13, "bold")).pack(side="left", padx=(0, 10))
-    # ==========================================
-    # FINAL CODE
-    # ==========================================
     if "test_apis" in callbacks:
         ctk.CTkButton(cta_row, text="Open API Tester", command=callbacks["test_apis"], height=34, width=152, corner_radius=RADIUS_CONTROL, fg_color=BG_SURFACE, hover_color=BG_SURFACE_HOVER, border_width=1, border_color=BORDER_COLOR, text_color=TEXT_MAIN, font=font_ui(13, "bold")).pack(side="left", padx=(0, 10))
-    # ==========================================
-    # MIDTERM CODE
-    # ==========================================
     ctk.CTkButton(cta_row, text="My Saved APIs", command=callbacks["saved"], height=34, width=136, corner_radius=RADIUS_CONTROL, fg_color=BG_SURFACE, hover_color=BG_SURFACE_HOVER, border_width=1, border_color=BORDER_COLOR, text_color=TEXT_SECONDARY, font=font_ui(13)).pack(side="left")
 
     grid = ctk.CTkFrame(container, fg_color="transparent")
@@ -173,9 +147,6 @@ def show_home_screen(content_frame, callbacks):
         (f"{saved_count} Saved APIs", "My Saved APIs", "Review your saved API collection, documentation links, and endpoint details.", "Manage Saved", callbacks["saved"], ACCENT_PRIMARY),
         (f"{activity_count} Logged Events", "Activity History", "Review timestamped API discovery, save, and removal entries from the activity log.", "View Activity", callbacks["activity"], COLOR_SUCCESS),
     ]
-    # ==========================================
-    # FINAL CODE
-    # ==========================================
     if "test_apis" in callbacks:
         verified_count = len(load_verified_free_apis())
         cards_data.insert(
@@ -189,9 +160,6 @@ def show_home_screen(content_frame, callbacks):
                 ACCENT_PRIMARY,
             ),
         )
-    # ==========================================
-    # MIDTERM CODE
-    # ==========================================
     for idx, (metric, card_title, card_desc, btn_text, cmd, accent) in enumerate(cards_data):
         card = ctk.CTkFrame(grid, corner_radius=RADIUS_PANEL, fg_color=BG_CARD, border_width=1, border_color=BORDER_COLOR)
         row_idx, col_idx = divmod(idx, 2)

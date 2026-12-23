@@ -1,4 +1,4 @@
-customtkinter
-PyMySQL
-requests
-python-dotenv
+customtkinter==6.0.0
+PyMySQL==1.2.4
+requests==2.34.2
+python-dotenv==1.2.4

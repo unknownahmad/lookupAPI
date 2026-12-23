@@ -65,16 +65,18 @@ https://github.com/user-attachments/assets/3c283c28-6a3c-4f20-99c2-334daa9a5a90
 
 ```text
 lookupAPI/
+├── .github/
+│   └── workflows/
+│       └── ci.yml                  # GitHub Actions CI (compile checks and offline tests)
 ├── main.py                         # Entry point that launches the GUI
-├── requirements.txt                # Required third-party Python packages
+├── requirements.txt                # Pinned third-party Python dependencies
 ├── schema.sql                      # MySQL database and apis table creation script
 ├── .env.example                    # Example MySQL environment variables
 ├── .gitignore                      # Ignores venv, __pycache__, .env, and runtime logs
 ├── README.md                       # Project documentation
 ├── data/
 │   ├── verified_free_apis.json     # 15 verified unauthenticated public APIs
-│   ├── API_CATALOGUE_REPORT.md     # Verification notes for the 15-API catalogue
-│   └── activity_log.txt            # Timestamped save and removal log
+│   └── API_CATALOGUE_REPORT.md     # Verification notes for the 15-API catalogue
 ├── functions/
 │   ├── models.py                   # APIResource, CatalogAPI, and SavedAPI classes
 │   ├── catalogue.py                # Catalogue loading, generators, lambda sorting, and notes
@@ -103,7 +105,7 @@ lookupAPI/
     └── theme.py                    # Shared dark theme colors, spacing, and font helpers
 ```
 
-The backend is organized into `main.py` plus ten focused modules under `functions/` (11 files total), while `ui/` holds the CustomTkinter interface, `data/` holds the JSON catalogue and logs, and `tests/` holds seven offline unit and integration test modules.
+The backend is organized into `main.py` plus ten focused modules under `functions/` (11 files total), while `ui/` holds the CustomTkinter interface, `data/` holds the JSON catalogue and verification notes, `.github/workflows/` holds CI configuration, and `tests/` holds seven offline unit and integration test modules. Runtime logs (`data/activity_log.txt` and `data/lookupapi.log`) are created locally as needed and excluded via `.gitignore`.
 
 ## How to Install and Run
 
@@ -188,19 +190,14 @@ The desktop window stays open until you click **Exit** in the sidebar or close t
 - **Per-hop timeouts:** HTTP request timeouts apply to each redirect hop (up to 6 total requests across 5 redirects) rather than as a single combined wall-clock deadline.
 - **Automated test scope:** Tests run offline with mocked HTTP, DNS, and MySQL rather than exercising live external APIs, a real MySQL server, or an interactive Tkinter main loop.
 
-## Python Concepts Demonstrated
+## Architecture and Engineering Practices
 
-- **Lists, dictionaries, sets, and tuples:** Used throughout the backend—for example, API dictionaries and category lists in `functions/catalogue.py` and `functions/api_directory.py`, `ALLOWED_HTTP_METHODS` (`set`) and `seen_keys` (`set` of deduplication `tuple` keys) in `functions/api_directory.py` and `functions/catalogue.py`, and `SUPPORTED_METHODS = ("GET",)` plus `REQUIRED_API_FIELDS` (`tuple`) in `functions/api_tester.py` and `functions/database.py`.
-- **Generators using `yield`:** `iter_catalogue_apis()` and `iter_apis_by_category()` in `functions/catalogue.py` yield validated `CatalogAPI` objects and filtered entries on demand.
-- **Lambda functions:** `group_apis_by_category()` in `functions/catalogue.py` uses a `lambda` key function to sort APIs alphabetically by name within each category.
-- **Classes and inheritance:** `functions/models.py` defines the base class `APIResource` and two subclasses, `CatalogAPI(APIResource)` and `SavedAPI(APIResource)`, using `super().__init__()` and `super().to_dict()` to handle catalogue entries and MySQL rows consistently.
-- **Custom decorator:** `functions/decorators.py` defines `@log_execution` using `functools.wraps` and `time.perf_counter()` to log function execution time and exception types (without logging arguments or credentials), applied in `functions/catalogue.py`, `functions/database.py`, and `functions/api_tester.py`.
-- **Exception handling:** Targeted `try`/`except` blocks catch `requests.exceptions` (including custom `SafeRedirectError` and `ResponseTooLargeError` subclasses) in `functions/http_client.py`, `functions/api_directory.py`, and `functions/api_tester.py`, `pymysql.Error` and `IntegrityError` in `functions/database.py`, and `OSError`/`ValueError` in `functions/catalogue.py` and `functions/utils.py`.
-- **Regular expressions and standard-library validation:** `functions/validators.py` combines `urllib.parse`, `ipaddress`, `socket.getaddrinfo()`, and compiled regexes (`HOSTNAME_LABEL_REGEX`, `HEADER_NAME_REGEX`, plus `URL_REGEX` exported for `models.py`) to validate URLs, hosts, IPs, and headers; `functions/catalogue.py` uses `re.search()` to extract rate-limit notes.
-- **Logging:** `functions/logger.py` configures Python's standard `logging` module (`configure_logger()` and `get_logger()`) to log events to the console and `data/lookupapi.log`.
-- **Functions and functional decomposition:** The backend is split into small single-purpose functions across `main.py` and the ten modules in `functions/`.
-- **External API integration:** `functions/api_directory.py` fetches live data from `https://api.apis.guru/v2/list.json` and OpenAPI spec URLs, and `functions/api_tester.py` sends real `GET` requests to public APIs through the shared `safe_http_get()` helper in `functions/http_client.py`.
-- **Database integration:** `functions/database.py` validates `.env` credentials loaded with `python-dotenv`, connects with `utf8mb4` and 10-second timeouts, and runs parameterized MySQL `SELECT`, `INSERT`, and `DELETE` queries with `PyMySQL`.
+- **Layered module separation:** Entry point (`main.py`), backend logic (`functions/`), CustomTkinter views (`ui/`), static catalogue data (`data/`), and offline tests (`tests/`) are separated with single-purpose modules and minimal cross-layer coupling.
+- **Domain modeling and lazy catalogue loading:** `functions/models.py` defines `APIResource` with `CatalogAPI` and `SavedAPI` subclasses for consistent serialization. `functions/catalogue.py` uses generator functions (`iter_catalogue_apis()`, `iter_apis_by_category()`) for on-demand filtering, `set`/`tuple` keys for deduplication, and regex parsing for rate-limit notes.
+- **Shared HTTP transport and validation boundary:** All outbound directory, OpenAPI specification, and API tester requests flow through `safe_http_get()` in `functions/http_client.py` and validation helpers in `functions/validators.py` (URL syntax, port bounds, credential rejection, IPv4/IPv6/DNS SSRF checks, CR/LF-safe header validation, per-hop redirect validation, cross-origin header allowlisting, and bounded streamed reads).
+- **Structured database persistence:** `functions/database.py` validates `.env` settings loaded via `python-dotenv`, connects with `utf8mb4` and 10-second timeouts, executes parameterized `PyMySQL` queries, isolates rollback and cursor/connection cleanup failures, and returns structured status dictionaries (`fetch_saved_APIs_result()`, `save_API_result()`, `remove_saved_API_result()`) alongside backwards-compatible wrappers.
+- **Non-blocking GUI concurrency:** `ui/window.py` and `ui/api_tester_panel.py` run network operations on daemon threads communicating through `queue.Queue` and Tkinter `after()` polling, with request IDs, navigation guards, worker exception recovery, and destroyed-widget checks so stale or failing jobs cannot corrupt the UI.
+- **Error isolation and credential-safe logging:** Targeted exception handling catches custom HTTP errors (`SafeRedirectError`, `ResponseTooLargeError`), `requests.exceptions`, `pymysql.Error`/`IntegrityError`, and `OSError`/`ValueError`. `functions/logger.py` logs to console and `data/lookupapi.log`, `@log_execution` records timing and exception types without logging arguments or credentials, and `functions/utils.py` persists timestamped activity entries without letting log-write failures overturn committed database operations.
 
 ## Testing
 

@@ -16,7 +16,7 @@ from functions.logger import get_logger
 from functions.models import CatalogAPI
 from functions.validators import validate_request_headers, validate_request_url
 
-DEFAULT_USER_AGENT = "LOOKUPAPI/1.0 (Python Desktop API Explorer; University Course Project)"
+DEFAULT_USER_AGENT = "LOOKUPAPI/1.0 (Python Desktop API Explorer)"
 DEFAULT_TIMEOUT = 15
 SUPPORTED_METHODS = ("GET",)
 MAX_RESPONSE_DISPLAY_CHARS = 250_000

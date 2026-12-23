@@ -1,7 +1,3 @@
-# ==========================================
-# FINAL CODE
-# ==========================================
-
 from functools import partial
 import tkinter as tk
 import customtkinter as ctk

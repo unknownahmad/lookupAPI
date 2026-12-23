@@ -1,7 +1,3 @@
-# ==========================================
-# FINAL CODE
-# ==========================================
-
 import customtkinter as ctk
 
 # Shared dark developer-tool colour palette
